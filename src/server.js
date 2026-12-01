@@ -32,9 +32,16 @@ const internalInventoryRoutes =
 const privacyRoutes =
   require("./routes/privacy.routes");
 
+const internalBlogRoutes =
+  require("./routes/internal-blog.routes");
+
 const {
   ensureGoalIndexes
 } = require("./services/goal/goal.service");
+
+const {
+  ensureBlogIndexes
+} = require("./services/blog/blog.service");
 
 
 const app =
@@ -121,6 +128,22 @@ app.use(
   }),
 
   privacyRoutes
+);
+
+
+// =========================================================
+// INTERNAL BLOG (dashboard writes, website reads)
+// =========================================================
+
+app.use(
+  "/api/internal/blog",
+
+  express.json({
+    limit:
+      "1mb"
+  }),
+
+  internalBlogRoutes
 );
 
 
@@ -227,6 +250,9 @@ const startServer =
        * per shop, so make sure it exists before serving.
        */
       await ensureGoalIndexes();
+
+      // Unique blog URL slugs.
+      await ensureBlogIndexes();
 
 
       app.listen(
