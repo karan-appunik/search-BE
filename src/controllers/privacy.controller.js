@@ -2,6 +2,8 @@ const Product = require("../models/Product");
 const { invalidateShop } = require("../services/search/jev-index.service");
 const { deleteGoal } = require("../services/goal/goal.service");
 const { forgetShopAnswers } = require("../services/ai/ai.service");
+const { deleteShopUsage } = require("../services/ai/ai-limit.service");
+const { deleteShopPlan } = require("../services/plan/plan.service");
 
 // =========================================================
 // GDPR: SHOP REDACT
@@ -43,11 +45,16 @@ const redactShop = async (req, res) => {
     // AI answers for this shop (in memory and stored)
     const answersDeleted = await forgetShopAnswers(shop);
 
+    // AI usage counts for this shop
+    const usageDeleted = await deleteShopUsage(shop);
+    await deleteShopPlan(shop);
+
     console.log("[SHOP REDACT] Complete", {
       shop,
       productsDeleted: deleteResult.deletedCount || 0,
       goalDeleted,
-      answersDeleted
+      answersDeleted,
+      usageDeleted
     });
 
     return res.status(200).json({

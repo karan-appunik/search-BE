@@ -31,6 +31,22 @@
     } =
       require("../goal/goal.service");
 
+    const {
+      getSearchAccess,
+      countSearch
+    } =
+      require("../plan/plan.service");
+
+    const {
+      isContextualQuery
+    } =
+      require("./query-type.service");
+
+    const {
+      isBillingEnabled
+    } =
+      require("../../config/plans");
+
 
     // JEV relevance scores (0..1) at/above this pick the in-stock
     // alternatives when nothing else matched. Configurable with an environment variable.
@@ -975,6 +991,16 @@
     // COMPACT AI CATALOG
     // =========================================================
 
+    const AI_DESCRIPTION_LENGTH = 250;
+
+    function shortDescription(description) {
+      const text = String(description || "").replace(/\s+/g, " ").trim();
+
+      return text.length > AI_DESCRIPTION_LENGTH
+        ? text.slice(0, AI_DESCRIPTION_LENGTH).replace(/\s+\S*$/, "")
+        : text;
+    }
+
     function buildAICatalog(
       products
     ) {
@@ -1009,8 +1035,13 @@
           if (
             product.description
           ) {
+            // Plans on: every word sent is paid for, and the start
+            // says what it is. Plans off: the full description, as
+            // before plans existed.
             item.description =
-              product.description;
+              isBillingEnabled()
+                ? shortDescription(product.description)
+                : product.description;
           }
 
 
@@ -2349,12 +2380,77 @@
     //   5. merchant rule (boost / exclude / demote) + cap
     // =========================================================
 
+    /*
+     * Applies the shop's plan (see plan.service.js) and counts the
+     * search. Instant previews, cancelled and empty searches are
+     * never counted. `ask` = a suggested question was chosen.
+     */
     const searchProducts =
+      async ({ shop, query, mode = "final", signal = null, ask = false }) => {
+        const access = await getSearchAccess(shop);
+
+        // Keyword limit reached: the storefront hands over to
+        // Shopify's own search.
+        if (access.useShopifySearch) {
+          return {
+            query: normalizeQuery(query),
+            intent: "limit_reached",
+            native: true,
+            products: []
+          };
+        }
+
+        const result = await runSearch({ shop, query, mode, signal, ask, access });
+
+        if (mode !== "preview" && !result?.aborted && result?.intent !== "empty") {
+          countSearch(shop, result?.servedBy === "ai" ? "ai" : "keyword");
+        }
+
+        return result;
+      };
+
+
+    /*
+     * Which engine answers a finished search when plans are on:
+     *   - suggested questions and contextual searches: AI
+     *   - plain product words: keywords, unless keywords find
+     *     nothing ("couch" in a store that says "sofa"): then AI
+     *   - AI limit reached or AI switched off: keywords
+     */
+    async function shouldUseKeywords({ shop, query, ask, access }) {
+      if (!access.billing) {
+        return false;
+      }
+
+      if (!access.canUseAi) {
+        return true;
+      }
+
+      if (ask || isContextualQuery(query)) {
+        return false;
+      }
+
+      // Still typing the first letters: not worth an AI search.
+      if (query.length < 4) {
+        return true;
+      }
+
+      const matches = await findSemanticCandidates({ shop, query, limit: 5 });
+
+      return matches.some(product =>
+        Number(product?._semanticScore) >= SEMANTIC_FALLBACK_MIN_SCORE
+      );
+    }
+
+
+    const runSearch =
       async ({
         shop,
         query,
         mode = "final",
-        signal = null
+        signal = null,
+        ask = false,
+        access
       }) => {
 
         if (!shop) {
@@ -2417,13 +2513,19 @@
          * AI can't recommend anything useful, so answer with JEV
          * and don't spend an AI call.
          */
+        const noProductWords =
+          !getMeaningfulQueryTokens(cleanQuery).length;
+
         const aiSkipped =
           searchMode === "final" &&
-          !getMeaningfulQueryTokens(cleanQuery).length;
+          (
+            noProductWords ||
+            await shouldUseKeywords({ shop, query: cleanQuery, ask, access })
+          );
 
         if (searchMode === "preview" || aiSkipped) {
           const previewReason = aiSkipped
-            ? "no product words yet, AI skipped"
+            ? (noProductWords ? "no product words yet, AI skipped" : "keyword search")
             : "preview mode";
 
           const {
@@ -2623,6 +2725,8 @@
             shop,
             query: cleanQuery,
             signal,
+            // Plans on: scales the daily AI brake (ai-limit.service).
+            monthlyAiLimit: access?.aiLimit,
             products: buildAICatalog(
               selectTopCandidatesForAI({
                 query: cleanQuery,

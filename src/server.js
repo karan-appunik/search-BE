@@ -1,3 +1,6 @@
+const path =
+  require("path");
+
 const express =
   require("express");
 
@@ -23,15 +26,25 @@ const goalRoutes =
 const statusRoutes =
   require("./routes/status.routes");
 
+const planRoutes =
+  require("./routes/plan.routes");
+
 const internalInventoryRoutes =
   require("./routes/internal-inventory.routes");
 
 const privacyRoutes =
   require("./routes/privacy.routes");
 
+const internalBlogRoutes =
+  require("./routes/internal-blog.routes");
+
 const {
   ensureGoalIndexes
 } = require("./services/goal/goal.service");
+
+const {
+  ensureBlogIndexes
+} = require("./services/blog/blog.service");
 
 
 const app =
@@ -91,6 +104,22 @@ app.use(
 
 
 // =========================================================
+// INTERNAL PLAN API (plan, monthly usage, AI switch)
+// =========================================================
+
+app.use(
+  "/api/internal/plan",
+
+  express.json({
+    limit:
+      "100kb"
+  }),
+
+  planRoutes
+);
+
+
+// =========================================================
 // INTERNAL INVENTORY + PRIVACY WEBHOOKS
 // =========================================================
 //
@@ -122,6 +151,22 @@ app.use(
 
 
 // =========================================================
+// INTERNAL BLOG (dashboard writes, website reads)
+// =========================================================
+
+app.use(
+  "/api/internal/blog",
+
+  express.json({
+    limit:
+      "1mb"
+  }),
+
+  internalBlogRoutes
+);
+
+
+// =========================================================
 // INTERNAL PRODUCT SYNC
 // =========================================================
 
@@ -146,6 +191,24 @@ app.use(
     limit:
       "1mb"
   })
+);
+
+
+// =========================================================
+// FAVICON (browser tab icon for api.askmerce.space)
+// =========================================================
+
+app.get(
+  "/favicon.ico",
+
+  (req, res) => {
+
+    return res.sendFile(
+      path.join(__dirname, "..", "public", "favicon.ico"),
+      { maxAge: "7d" }
+    );
+
+  }
 );
 
 
@@ -206,6 +269,9 @@ const startServer =
        * per shop, so make sure it exists before serving.
        */
       await ensureGoalIndexes();
+
+      // Unique blog URL slugs.
+      await ensureBlogIndexes();
 
 
       app.listen(
