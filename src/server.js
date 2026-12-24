@@ -26,6 +26,9 @@ const goalRoutes =
 const statusRoutes =
   require("./routes/status.routes");
 
+const planRoutes =
+  require("./routes/plan.routes");
+
 const internalInventoryRoutes =
   require("./routes/internal-inventory.routes");
 
@@ -97,6 +100,22 @@ app.use(
   }),
 
   statusRoutes
+);
+
+
+// =========================================================
+// INTERNAL PLAN API (plan, monthly usage, AI switch)
+// =========================================================
+
+app.use(
+  "/api/internal/plan",
+
+  express.json({
+    limit:
+      "100kb"
+  }),
+
+  planRoutes
 );
 
 

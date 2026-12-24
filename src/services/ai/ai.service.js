@@ -104,6 +104,12 @@ const {
   clearShopAnswers
 } = require("./answer-cache.service");
 
+// Per-shop limit on AI calls, and usage counts for costing.
+const {
+  reserveAiCall,
+  recordAiUsage
+} = require("./ai-limit.service");
+
 /*
  * Bumped every time a shop's products change. An AI request that
  * was already running when that happened doesn't save its answer
@@ -683,7 +689,9 @@ const recommendProducts =
     signal = null,
     query,
     products,
-    mode = "search"
+    mode = "search",
+    // Plan's monthly AI searches (billing on), for the daily brake.
+    monthlyAiLimit
   }) => {
 
     const cleanQuery =
@@ -821,6 +829,12 @@ const recommendProducts =
       return storedResult;
 
     }
+
+
+    // Throws when the shop is over its limit; search.service then
+    // answers with JEV, as for any other AI failure.
+    // Billing off: returns at once (no limit, no database).
+    await reserveAiCall(shop, Date.now(), { monthlyAiLimit });
 
 
     console.log(
@@ -1096,6 +1110,9 @@ No match:
       );
 
     }
+
+
+recordAiUsage(shop, data);
 
 
 console.log(

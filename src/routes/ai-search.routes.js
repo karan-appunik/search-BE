@@ -14,6 +14,10 @@ const {
     getStorefrontCatalog
 } = require("../services/search/storefront-catalog.service");
 
+const {
+    getSearchAccess
+} = require("../services/plan/plan.service");
+
 const router =
     express.Router();
 
@@ -46,6 +50,15 @@ router.get(
                 return res.status(400).json({
                     success: false,
                     message: "Shop is required"
+                });
+            }
+
+            // Keyword limit reached: Shopify's own search takes over.
+            if ((await getSearchAccess(shop)).useShopifySearch) {
+                return res.status(200).json({
+                    success: true,
+                    enabled: false,
+                    native: true
                 });
             }
 
@@ -160,6 +173,7 @@ router.get(
                     shop,
                     query,
                     mode,
+                    ask: req.query.ask === "1",
                     signal: controller.signal
                 });
 
