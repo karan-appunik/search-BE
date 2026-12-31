@@ -1,6 +1,8 @@
 const { Marked } = require("marked");
 
 const BlogPost = require("../../models/BlogPost");
+const { SITE } = require("./blog-site");
+const { ownedImageId, deleteImage } = require("./blog-image.service");
 
 // =========================================================
 // BLOG SERVICE
@@ -11,7 +13,6 @@ const BlogPost = require("../../models/BlogPost");
 // the internal API); the website only reads published ones.
 // =========================================================
 
-const SITE = "https://askmerce.space";
 const INDEXNOW_KEY = "da201de9c04a411b9f43aa0912645930";
 
 const CATEGORIES = ["Guides", "Shopify search", "Askmerce updates"];
@@ -114,6 +115,42 @@ const slugify = (value) =>
 
 const text = (value, max) => String(value ?? "").trim().slice(0, max);
 
+// ---------------------------------------------------------
+// PUBLISH DATE (India time)
+// ---------------------------------------------------------
+//
+// A date picked in the dashboard means 00:00 in India (IST, UTC+05:30)
+// on that day. Full ISO timestamps are accepted as they are.
+// ---------------------------------------------------------
+
+const IST_OFFSET = "+05:30";
+
+const parsePublishDate = (raw) => {
+  const value = String(raw || "").trim();
+  if (!value) return null;
+
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(value)
+    ? new Date(`${value}T00:00:00${IST_OFFSET}`)
+    : /^\d{4}-\d{2}-\d{2}T/.test(value) ? new Date(value) : new Date(NaN);
+
+  if (Number.isNaN(date.getTime())) return null;
+
+  // Reject dates JavaScript would roll over (e.g. 2026-02-31).
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value) && istDateString(date) !== value) return null;
+
+  return date;
+};
+
+// "YYYY-MM-DD" of an instant as seen in India.
+const istDateString = (date) =>
+  new Date(date.getTime() + 5.5 * 60 * 60 * 1000).toISOString().slice(0, 10);
+
+// A post is live on the website when it is published and its date has come.
+const isLive = (post, now = new Date()) =>
+  Boolean(post && post.status === "published" && post.publishedAt && new Date(post.publishedAt) <= now);
+
+const liveQuery = (now = new Date()) => ({ status: "published", publishedAt: { $lte: now } });
+
 /*
  * Returns { errors, data }. `errors` is a list of plain-language
  * messages shown in the dashboard.
@@ -150,8 +187,19 @@ const validatePostInput = (input = {}) => {
   }
   if (coverImageUrl && !coverImageAlt) errors.push("Add a short description (alt text) for the cover image.");
 
+  // Optional publish date chosen in the dashboard ("YYYY-MM-DD", India time).
+  // Empty = keep the post's date, or now when first published.
+  // A date in the past back-dates the post; one in the future schedules it.
+  let publishedAt = null;
+  const rawDate = text(input.publishedAt, 40);
+  if (rawDate) {
+    publishedAt = parsePublishDate(rawDate);
+    if (!publishedAt) errors.push("Publish date is not a valid date.");
+  }
+
   return {
     errors,
+    publishedAt,
     data: {
       title, slug, seoTitle, excerpt, content, coverImageUrl, coverImageAlt,
       category, tags, author, status
@@ -189,7 +237,8 @@ const pingIndexNow = (urls) => {
 const LIST_FIELDS = "title slug excerpt coverImageUrl coverImageAlt category tags author status publishedAt readingMinutes createdAt updatedAt";
 
 const listPosts = async ({ status = "published", page = 1, limit = 12 } = {}) => {
-  const query = status === "all" ? {} : { status: "published" };
+  // The website only gets live posts; the dashboard ("all") gets everything.
+  const query = status === "all" ? {} : liveQuery();
   const safeLimit = Math.min(Math.max(Number(limit) || 12, 1), 100);
   const safePage = Math.max(Number(page) || 1, 1);
 
@@ -206,7 +255,7 @@ const listPosts = async ({ status = "published", page = 1, limit = 12 } = {}) =>
 const getPostById = (id) => BlogPost.findById(id).lean();
 
 const getPublishedBySlug = (slug) =>
-  BlogPost.findOne({ slug: slugify(slug), status: "published" }).lean();
+  BlogPost.findOne({ slug: slugify(slug), ...liveQuery() }).lean();
 
 // ---------------------------------------------------------
 // WRITE
@@ -214,8 +263,18 @@ const getPublishedBySlug = (slug) =>
 
 const postUrl = (slug) => `${SITE}/blog/${slug}`;
 
+// Deletes an uploaded image unless another post still uses it.
+const removeUnusedImage = async (imageId) => {
+  try {
+    const stillUsed = await BlogPost.exists({ coverImageUrl: { $regex: `/blog-images/${imageId}\\.` } });
+    if (!stillUsed) await deleteImage(imageId);
+  } catch (error) {
+    console.warn("[BLOG] Could not delete old image:", error.message);
+  }
+};
+
 const savePost = async (id, input) => {
-  const { errors, data } = validatePostInput(input);
+  const { errors, data, publishedAt } = validatePostInput(input);
 
   if (errors.length) return { errors };
 
@@ -228,25 +287,40 @@ const savePost = async (id, input) => {
   if (id && !existing) return { notFound: true };
 
   const post = existing || new BlogPost();
-  const wasPublished = post.status === "published";
+  const wasLive = isLive(post);
   const oldSlug = post.slug;
+  const oldPublishedAt = post.publishedAt;
+  const oldCoverId = ownedImageId(post.coverImageUrl);
 
   Object.assign(post, data, {
     contentHtml: renderMarkdown(data.content),
     readingMinutes: readingMinutes(data.content)
   });
 
-  if (data.status === "published" && !post.publishedAt) {
+  if (publishedAt) {
+    // Re-saving with the date already shown in the dashboard keeps the exact time.
+    const sameDay = oldPublishedAt && istDateString(new Date(oldPublishedAt)) === istDateString(publishedAt);
+    if (!sameDay) post.publishedAt = publishedAt;
+  } else if (data.status === "published" && !post.publishedAt) {
     post.publishedAt = new Date();
   }
 
   await post.save();
 
-  if (post.status === "published" || wasPublished) {
+  // Search engines are only told about posts that are live right now
+  // (never a scheduled one), or that just stopped being live.
+  const nowLive = isLive(post);
+
+  if (nowLive || wasLive) {
     const urls = [`${SITE}/blog`];
-    if (post.status === "published") urls.push(postUrl(post.slug));
-    if (wasPublished && oldSlug && oldSlug !== post.slug) urls.push(postUrl(oldSlug));
+    if (nowLive) urls.push(postUrl(post.slug));
+    if (wasLive && oldSlug && oldSlug !== post.slug) urls.push(postUrl(oldSlug));
     pingIndexNow(urls);
+  }
+
+  // A replaced cover image that we uploaded is no longer needed.
+  if (oldCoverId && oldCoverId !== ownedImageId(post.coverImageUrl)) {
+    await removeUnusedImage(oldCoverId);
   }
 
   return { post: post.toObject() };
@@ -255,9 +329,12 @@ const savePost = async (id, input) => {
 const deletePost = async (id) => {
   const post = await BlogPost.findByIdAndDelete(id).lean();
 
-  if (post?.status === "published") {
+  if (isLive(post)) {
     pingIndexNow([`${SITE}/blog`, postUrl(post.slug)]);
   }
+
+  const coverId = ownedImageId(post?.coverImageUrl);
+  if (coverId) await removeUnusedImage(coverId);
 
   return Boolean(post);
 };
@@ -268,6 +345,10 @@ module.exports = {
   CATEGORIES,
   renderMarkdown,
   validatePostInput,
+  parsePublishDate,
+  istDateString,
+  isLive,
+  liveQuery,
   listPosts,
   getPostById,
   getPublishedBySlug,
