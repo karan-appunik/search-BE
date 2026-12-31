@@ -1,6 +1,8 @@
 const mongoose = require("mongoose");
 
 const blog = require("../services/blog/blog.service");
+const images = require("../services/blog/blog-image.service");
+const BlogPost = require("../models/BlogPost");
 
 // =========================================================
 // BLOG (internal API)
@@ -11,6 +13,9 @@ const blog = require("../services/blog/blog.service");
 // =========================================================
 
 const isId = (value) => mongoose.isValidObjectId(value);
+
+// Strict 24-hex id (also keeps the id safe to use inside a regex).
+const isHexId = (value) => /^[a-f0-9]{24}$/.test(String(value));
 
 const fail = (res, status, message, extra = {}) =>
   res.status(status).json({ success: false, message, ...extra });
@@ -68,6 +73,38 @@ const previewPost = handle("preview", async (req, res) => {
   return res.json({ success: true, data: { html: blog.renderMarkdown(content) } });
 });
 
+// ---- cover images ----
+
+const uploadImage = handle("image upload", async (req, res) => {
+  const result = await images.storeImage(Buffer.isBuffer(req.body) ? req.body : null);
+  if (result.error) return fail(res, result.status, result.error);
+  return res.status(201).json({ success: true, data: result.image });
+});
+
+const getImage = handle("image get", async (req, res) => {
+  const image = await images.getImage(req.params.id);
+  if (!image) return fail(res, 404, "Image not found");
+
+  const bytes = Buffer.isBuffer(image.data) ? image.data : Buffer.from(image.data.buffer);
+
+  res.set("Content-Type", image.contentType);
+  res.set("Content-Length", String(bytes.length));
+  res.set("X-Content-Type-Options", "nosniff");
+  return res.send(bytes);
+});
+
+const deleteImage = handle("image delete", async (req, res) => {
+  if (!isHexId(req.params.id)) return fail(res, 404, "Image not found");
+
+  // Never delete an image a post still shows.
+  const inUse = await BlogPost.exists({ coverImageUrl: { $regex: `/blog-images/${req.params.id}\\.` } });
+  if (inUse) return fail(res, 409, "This image is used by a post.");
+
+  const deleted = await images.deleteImage(req.params.id);
+  if (!deleted) return fail(res, 404, "Image not found");
+  return res.json({ success: true });
+});
+
 const listCategories = (req, res) => res.json({ success: true, data: blog.CATEGORIES });
 
 module.exports = {
@@ -78,5 +115,8 @@ module.exports = {
   updatePost: savePost("update"),
   deletePost,
   previewPost,
-  listCategories
+  listCategories,
+  uploadImage,
+  getImage,
+  deleteImage
 };
